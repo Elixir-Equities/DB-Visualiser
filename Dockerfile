@@ -33,7 +33,7 @@ RUN npm run build
 
 
 # ── Stage 2: runtime image (FastAPI + nginx) ─────────────────────────────────
-FROM python:3.10-slim
+FROM python:3.14-slim-trixie
 
 # nginx + envsubst (gettext-base) for nginx.conf.template substitution
 RUN apt-get update && apt-get install -y --no-install-recommends \
