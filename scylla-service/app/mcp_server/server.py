@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from fastmcp import FastMCP
 from starlette.middleware import Middleware
-from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.mcp_server.auth import ApiKeyMiddleware
 from app.mcp_server.query_tools import query_tools
@@ -25,6 +24,8 @@ mcp = FastMCP(
 mcp.mount(schema_tools)
 mcp.mount(query_tools)
 
+# Served at exactly /mcp, the path main.py routes to it and the gateway
+# calls; fastmcp 2.14 redirects /mcp/ to /mcp.
 # Stateless so any pod behind the load balancer can answer any request,
 # with no MCP session pinned to the pod that started it.
 mcp_app = mcp.http_app(
@@ -32,27 +33,3 @@ mcp_app = mcp.http_app(
     stateless_http=True,
     middleware=[Middleware(ApiKeyMiddleware)],
 )
-
-
-class _AddTrailingSlash:
-    """
-    Hand /mcp to the MCP app as /mcp/.
-
-    FastMCP 2.9 always serves its endpoint at "/mcp/" and redirects "/mcp"
-    there, while main.py routes exactly "/mcp" to it, so the two redirect to
-    each other forever. Rewriting the path answers /mcp directly, with no
-    redirect for a client behind the gateway to follow.
-    """
-
-    def __init__(self, app: ASGIApp):
-        self.app = app
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and not scope["path"].endswith("/"):
-            path = scope["path"] + "/"
-            scope = {**scope, "path": path, "raw_path": path.encode()}
-        await self.app(scope, receive, send)
-
-
-# What main.py routes /mcp to; mcp_app itself is still needed for its lifespan.
-mcp_route = _AddTrailingSlash(mcp_app)

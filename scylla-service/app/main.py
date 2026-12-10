@@ -11,7 +11,7 @@ from app.core.config import get_settings
 from app.core.logging import configure_logging, get_logger
 from app.core.responses import err
 from app.db.session import init_session, shutdown_session
-from app.mcp_server import mcp_app, mcp_route
+from app.mcp_server import mcp_app
 
 configure_logging()
 logger = get_logger(__name__)
@@ -91,4 +91,4 @@ app.include_router(v1_router)
 # MCP endpoint for AI clients, at /mcp (checks X-API-Key itself, see
 # mcp_server/auth.py). A route for exactly /mcp, not a mount at "/", so it
 # never catches requests meant for other routes.
-app.add_route("/mcp", mcp_route, include_in_schema=False)
+app.add_route("/mcp", mcp_app, include_in_schema=False)
