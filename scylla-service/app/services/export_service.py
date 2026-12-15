@@ -22,6 +22,7 @@ from fastapi import HTTPException
 from app.core.logging import get_logger
 from app.db.session import get_session
 from app.masking import ProtectedQueryError, analyze_protected_query, mask_rows
+from app.masking.chat_history import mask_chat_history_rows
 from app.masking.audit import (
     log_masking_error,
     log_query_done,
@@ -76,7 +77,8 @@ async def start_csv_export(raw_query: str) -> Iterator[bytes]:
     log_query_execute(logger, protected_query, query, EXPORT_FETCH_SIZE, False)
 
     session = get_session()
-    stmt = SimpleStatement(query, fetch_size=EXPORT_FETCH_SIZE)
+    chat = protected_query.chat if protected_query else None
+    stmt = SimpleStatement(chat.query if chat else query, fetch_size=EXPORT_FETCH_SIZE)
     loop = asyncio.get_event_loop()
 
     try:
@@ -101,15 +103,24 @@ async def start_csv_export(raw_query: str) -> Iterator[bytes]:
         detail = "Query execution error" if protected_query else f"Query execution error: {exc}"
         raise HTTPException(status_code=500, detail=detail) from exc
 
-    columns: List[str] = list(result.column_names or [])
+    result_columns: List[str] = list(result.column_names or [])
+    # Key columns added only for chat masking are not exported.
+    columns = [c for c in result_columns if not chat or c not in chat.hidden_columns]
 
     def prepare_page(rows: Any) -> List[List[str]]:
         if not protected_query:
             return [[_to_cell(value) for value in row] for row in rows]
         try:
-            masked = mask_rows(
-                (dict(row._asdict()) for row in rows), protected_query.policy,
-            )
+            if chat:
+                masked = mask_chat_history_rows(
+                    session,
+                    protected_query,
+                    [dict(zip(result_columns, row, strict=True)) for row in rows],
+                )
+            else:
+                masked = mask_rows(
+                    (dict(row._asdict()) for row in rows), protected_query.policy,
+                )
             return [[_to_cell(row[column]) for column in columns] for row in masked]
         except Exception as exc:
             log_masking_error(logger, protected_query, exc)
