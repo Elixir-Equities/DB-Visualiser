@@ -12,9 +12,13 @@ import re
 from dataclasses import dataclass
 from typing import List, Optional, Sequence
 
+from app.masking.ch_policy import CH_KEY_COLUMNS, CH_MASKED_FIELDS
 from app.masking.policy import TableMaskingPolicy
 from app.masking.registry import (
     get_table_policy,
+    is_ch_masked_keyspace,
+    is_ch_masked_table_name,
+    is_chat_history_source,
     is_protected_keyspace,
     is_protected_source,
 )
@@ -51,12 +55,29 @@ class _Token:
 
 
 @dataclass(frozen=True)
+class ChatHistoryQuery:
+    """How to run a chat-history SELECT whose rows need chat masking.
+
+    Chat masking finds each row's place in its conversation by the table's
+    primary key, so the key columns are added to the projection when the
+    caller left them out, and ``hidden_columns`` are dropped again before the
+    rows are returned.
+    """
+
+    query: str
+    hidden_columns: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class ProtectedQuery:
     keyspace: str
     table: str
     policy: TableMaskingPolicy
     fingerprint: str
     projection_visibility: Optional[tuple[bool, ...]] = None
+    # Set when the rows must go through chat masking (app/masking/chat_history.py)
+    # rather than placeholder masking.
+    chat: Optional[ChatHistoryQuery] = None
 
     def result_policy(self, columns: Sequence[str]) -> TableMaskingPolicy:
         """Map validated aggregate outputs to the database's actual labels.
@@ -204,6 +225,17 @@ def _strip_trailing_semicolon(tokens: Sequence[_Token]) -> List[_Token]:
 
 
 def _qualified_keyspace_reference(tokens: Sequence[_Token]) -> bool:
+    for index, token in enumerate(tokens):
+        # The chat-history table named without its keyspace would be read from
+        # whatever keyspace the shared session is in, past this analysis.
+        # Treat it as protected so it is rejected as unqualified.
+        identifier = _identifier(token)
+        if (
+            identifier is not None
+            and is_ch_masked_table_name(identifier)
+            and (index == 0 or tokens[index - 1].value != ".")
+        ):
+            return True
     for index, token in enumerate(tokens[:-2]):
         identifier = _identifier(token)
         table = _identifier(tokens[index + 2])
@@ -216,7 +248,11 @@ def _qualified_keyspace_reference(tokens: Sequence[_Token]) -> bool:
             return True
     if len(tokens) >= 2 and tokens[0].keyword == "use":
         identifier = _identifier(tokens[1])
-        return identifier is not None and is_protected_keyspace(identifier)
+        # USE changes the keyspace of the session every request shares, which
+        # would let unqualified table names reach protected data.
+        return identifier is not None and (
+            is_protected_keyspace(identifier) or is_ch_masked_keyspace(identifier)
+        )
     return False
 
 
@@ -500,8 +536,10 @@ def analyze_protected_query(query: str) -> Optional[ProtectedQuery]:
         _unsafe("Only SELECT queries are supported for protected PFR data")
 
     from_index = _find_top_level_keyword(tokens, "from", start=1)
-    if from_index is None or from_index + 3 >= len(tokens):
+    if from_index is None or from_index + 1 >= len(tokens):
         _unsafe()
+    if from_index + 3 >= len(tokens) or tokens[from_index + 2].value != ".":
+        _unsafe("Name protected tables with their keyspace, e.g. SELECT * FROM keyspace.table")
 
     keyspace = _identifier(tokens[from_index + 1])
     table = _identifier(tokens[from_index + 3])
@@ -519,8 +557,24 @@ def analyze_protected_query(query: str) -> Optional[ProtectedQuery]:
     if policy is None:
         _unsafe("Unknown table in protected PFR keyspace")
 
-    projection_visibility = _validate_projection(tokens[1:from_index], policy)
+    projection = tokens[1:from_index]
+    chat_source = is_chat_history_source(keyspace, table)
+    # SELECT DISTINCT lists the chats themselves (Scylla allows it only on the
+    # partition key), so it is allowed on the chat table for visible columns.
+    distinct = chat_source and bool(projection) and projection[0].keyword == "distinct"
+    if distinct:
+        projection = projection[1:]
+        _validate_distinct(projection, policy)
+
+    projection_visibility = _validate_projection(projection, policy)
     _validate_tail(tokens[from_index + 4 :], policy)
+
+    # Aggregate queries keep placeholder masking: their rows are groups, not
+    # messages, so there is no conversation to read them against. DISTINCT
+    # reads no masked column, so it needs no masking either.
+    chat = None
+    if projection_visibility is None and chat_source and not distinct:
+        chat = _chat_history_query(query, projection)
 
     return ProtectedQuery(
         keyspace=keyspace,
@@ -528,6 +582,38 @@ def analyze_protected_query(query: str) -> Optional[ProtectedQuery]:
         policy=policy,
         fingerprint=_shape_fingerprint(tokens),
         projection_visibility=projection_visibility,
+        chat=chat,
+    )
+
+
+def _validate_distinct(projection: Sequence[_Token], policy: TableMaskingPolicy) -> None:
+    if not projection:
+        _unsafe()
+    for part in _split_top_level(projection, symbol=","):
+        field = _identifier(part[0])
+        if len(part) != 1 or field is None or not policy.is_visible(field):
+            _unsafe("SELECT DISTINCT is allowed only on visible columns, e.g. SELECT DISTINCT cp_ip_id")
+
+
+def _chat_history_query(
+    query: str,
+    projection: Sequence[_Token],
+) -> Optional[ChatHistoryQuery]:
+    """Chat masking for a validated, non-aggregate projection, or None when
+    it selects no masked column and so needs none."""
+    if len(projection) == 1 and projection[0].value == "*":
+        return ChatHistoryQuery(query=query)
+
+    # Validated as direct columns only, so each part is one identifier.
+    names = [_identifier(part[0]) for part in _split_top_level(projection, symbol=",")]
+    if not any(name in CH_MASKED_FIELDS for name in names):
+        return None
+
+    missing = tuple(column for column in CH_KEY_COLUMNS if column not in names)
+    end = projection[-1].end
+    return ChatHistoryQuery(
+        query=query[:end] + "".join(f", {column}" for column in missing) + query[end:],
+        hidden_columns=missing,
     )
 
 

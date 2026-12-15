@@ -22,6 +22,7 @@ from app.masking import (
     analyze_protected_query,
     mask_rows,
 )
+from app.masking.chat_history import mask_chat_history_rows
 from app.masking.query_analyzer import analyze_aggregate_execution
 from app.schemas.query import QueryResponse
 from app.services.aggregate_execution import execute_aggregate
@@ -54,7 +55,10 @@ async def run_query(
     log_query_execute(logger, protected_query, query, page_size, bool(decoded_state))
 
     session = get_session()
-    stmt = SimpleStatement(query, fetch_size=page_size)
+    # Chat-history queries may need key columns added for masking. The paging
+    # token is still tied to the query as the caller wrote it.
+    chat = protected_query.chat if protected_query else None
+    stmt = SimpleStatement(chat.query if chat else query, fetch_size=page_size)
     loop = asyncio.get_event_loop()
 
     try:
@@ -99,10 +103,16 @@ async def run_query(
             raw_rows: List[Dict[str, Any]] = [
                 dict(zip(columns, row, strict=True)) for row in result.current_rows
             ]
-            rows = serialize_rows(
-                mask_rows(raw_rows, protected_query.result_policy(columns))
-            )
-            del raw_rows
+            if chat:
+                # Reads each chat on the page again, so off the event loop.
+                masked_rows = await loop.run_in_executor(
+                    None, mask_chat_history_rows, session, protected_query, raw_rows,
+                )
+                columns = [c for c in columns if c not in chat.hidden_columns]
+            else:
+                masked_rows = mask_rows(raw_rows, protected_query.result_policy(columns))
+            rows = serialize_rows(masked_rows)
+            del raw_rows, masked_rows
         except Exception as exc:
             log_masking_error(logger, protected_query, exc)
             raise HTTPException(
