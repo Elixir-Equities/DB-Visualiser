@@ -23,6 +23,14 @@ spec:
     metadata:
       labels:
         app: scylla-visualizer-service
+      annotations:
+        # Keep the Istio sidecar alive until the app has closed its
+        # connections on shutdown. Without this, the sidecar exits first
+        # during a rollout and the app's Scylla driver logs
+        # "Connection refused" while it is being stopped.
+        proxy.istio.io/config: |
+          proxyMetadata:
+            EXIT_ON_ZERO_ACTIVE_CONNECTIONS: "true"
     spec:
       containers:
         - name: scylla-visualizer-service
