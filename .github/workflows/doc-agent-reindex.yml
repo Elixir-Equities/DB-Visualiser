@@ -1,0 +1,15 @@
+# Keeps the doc agent's index of this repo current: every push to cb-test,
+# merged pull requests included, queues a re-index of that commit.
+# The shared logic lives in Elixir-Equities/paisasmart-doc-agent; this
+# file is identical in every repo. It never fails a build.
+name: Doc agent re-index
+
+on:
+  push:
+    branches: [cb-test]
+  workflow_dispatch:
+
+jobs:
+  reindex:
+    uses: Elixir-Equities/paisasmart-doc-agent/.github/workflows/reindex.yml@cb-test
+    secrets: inherit
